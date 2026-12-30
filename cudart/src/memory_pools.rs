@@ -13,6 +13,46 @@ use crate::result::{CudaResult, CudaResultWrap};
 use crate::slice::{AllocationData, CudaSlice, CudaSliceMut, DeviceSlice};
 use crate::stream::CudaStream;
 
+/// Process-wide hooks that let the application serve `DevicePoolAllocation`s from an allocator of
+/// its own, so that one allocator owns the whole card. The alloc hook returns `None` to decline,
+/// and the call falls through to the CUDA pool; otherwise it returns the result code, with `*out`
+/// set on success. The free hook returns whether it owned the pointer. Without hooks installed,
+/// every call takes the CUDA path as before.
+pub type PoolAllocHook = unsafe fn(
+    out: *mut *mut c_void,
+    len: usize,
+    pool: cudaMemPool_t,
+    stream: cudaStream_t,
+) -> Option<CudaError>;
+pub type PoolFreeHook = unsafe fn(ptr: *mut c_void, stream: cudaStream_t) -> bool;
+static POOL_HOOKS: std::sync::OnceLock<(PoolAllocHook, PoolFreeHook)> = std::sync::OnceLock::new();
+
+/// Install the hooks once; later calls are ignored. Returns whether these hooks are the ones set.
+pub fn set_pool_hooks(alloc: PoolAllocHook, free: PoolFreeHook) -> bool {
+    POOL_HOOKS.set((alloc, free)).is_ok()
+}
+
+#[inline]
+unsafe fn hooked_alloc(
+    out: *mut *mut c_void,
+    len: usize,
+    pool: cudaMemPool_t,
+    stream: cudaStream_t,
+) -> Option<CudaError> {
+    match POOL_HOOKS.get() {
+        Some((a, _)) if len > 0 => a(out, len, pool, stream),
+        _ => None,
+    }
+}
+
+#[inline]
+unsafe fn hooked_free(ptr: *mut c_void, stream: cudaStream_t) -> bool {
+    match POOL_HOOKS.get() {
+        Some((_, f)) => f(ptr, stream),
+        None => false,
+    }
+}
+
 // CUDA 13 wraps `cudaMemLocation.id` in an anonymous union (`__bindgen_anon_1`);
 // CUDA 12 keeps it a flat `id` field. Build the version-appropriate value.
 #[cfg(cuda_13)]
@@ -223,15 +263,21 @@ impl<'a, T> DevicePoolAllocation<'a, T> {
         let layout = Layout::array::<T>(length).unwrap();
         let mut dev_ptr = MaybeUninit::<*mut c_void>::uninit();
         unsafe {
-            cudaMallocAsync(dev_ptr.as_mut_ptr(), layout.size(), stream.into())
-                .wrap_maybe_uninit(dev_ptr)
-                .map(|ptr| Self {
-                    data: AllocationData {
-                        ptr: ptr as *mut T,
-                        len: length,
-                    },
-                    stream,
-                })
+            hooked_alloc(
+                dev_ptr.as_mut_ptr(),
+                layout.size(),
+                std::ptr::null_mut(),
+                stream.into(),
+            )
+            .unwrap_or_else(|| cudaMallocAsync(dev_ptr.as_mut_ptr(), layout.size(), stream.into()))
+            .wrap_maybe_uninit(dev_ptr)
+            .map(|ptr| Self {
+                data: AllocationData {
+                    ptr: ptr as *mut T,
+                    len: length,
+                },
+                stream,
+            })
         }
     }
 
@@ -243,12 +289,20 @@ impl<'a, T> DevicePoolAllocation<'a, T> {
         let layout = Layout::array::<T>(length).unwrap();
         let mut dev_ptr = MaybeUninit::<*mut c_void>::uninit();
         unsafe {
-            cudaMallocFromPoolAsync(
+            hooked_alloc(
                 dev_ptr.as_mut_ptr(),
                 layout.size(),
                 pool.handle,
                 stream.into(),
             )
+            .unwrap_or_else(|| {
+                cudaMallocFromPoolAsync(
+                    dev_ptr.as_mut_ptr(),
+                    layout.size(),
+                    pool.handle,
+                    stream.into(),
+                )
+            })
             .wrap_maybe_uninit(dev_ptr)
             .map(|ptr| Self {
                 data: AllocationData {
@@ -264,6 +318,9 @@ impl<'a, T> DevicePoolAllocation<'a, T> {
         unsafe {
             let ptr = self.as_c_void_ptr() as *mut c_void;
             mem::forget(self);
+            if hooked_free(ptr, stream.into()) {
+                return Ok(());
+            }
             cudaFreeAsync(ptr, stream.into()).wrap()
         }
     }
@@ -297,6 +354,9 @@ impl<'a, T> DevicePoolAllocation<'a, T> {
 impl<'a, T> Drop for DevicePoolAllocation<'a, T> {
     fn drop(&mut self) {
         unsafe {
+            if hooked_free(self.as_mut_c_void_ptr(), self.stream.into()) {
+                return;
+            }
             cudaFreeAsync(self.as_mut_c_void_ptr(), self.stream.into()).eprint_error_and_backtrace()
         };
     }
