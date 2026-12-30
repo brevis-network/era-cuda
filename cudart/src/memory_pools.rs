@@ -27,7 +27,7 @@ pub type PoolAllocHook = unsafe fn(
 pub type PoolFreeHook = unsafe fn(ptr: *mut c_void, stream: cudaStream_t) -> bool;
 static POOL_HOOKS: std::sync::OnceLock<(PoolAllocHook, PoolFreeHook)> = std::sync::OnceLock::new();
 
-/// Install the hooks once; later calls are ignored. Returns whether these hooks are the ones set.
+/// Install the hooks once; later calls are ignored. Returns whether this call installed them.
 pub fn set_pool_hooks(alloc: PoolAllocHook, free: PoolFreeHook) -> bool {
     POOL_HOOKS.set((alloc, free)).is_ok()
 }
